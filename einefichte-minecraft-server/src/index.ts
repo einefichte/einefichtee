@@ -3,6 +3,7 @@ import { DurableObject } from "cloudflare:workers";
 
 type Player = {
   id: string;
+  name: string;
   x: number;
   y: number;
   z: number;
@@ -10,54 +11,116 @@ type Player = {
   pitch: number;
 };
 
-type PlayerMessage = {
-  type: "move";
-  x: number;
-  y: number;
-  z: number;
-  yaw: number;
-  pitch: number;
-};
+type ClientMessage =
+  | {
+      type: "move";
+      x: number;
+      y: number;
+      z: number;
+      yaw: number;
+      pitch: number;
+    }
+  | {
+      type: "block";
+      x: number;
+      y: number;
+      z: number;
+      block: string;
+    };
 
-type BlockMessage = {
-  type: "block";
+type StoredBlock = {
   x: number;
   y: number;
   z: number;
   block: string;
 };
 
-type ClientMessage = PlayerMessage | BlockMessage;
-
 const MAX_PLAYERS = 5;
+const MAX_NAME_LENGTH = 16;
 
-const ALLOWED_BLOCKS = [
+const ALLOWED_BLOCKS = new Set([
   "air",
   "grass",
   "dirt",
   "stone",
+  "cobblestone",
+  "sand",
   "wood",
-  "water"
-];
+  "leaves",
+  "planks",
+  "bricks",
+  "glass",
+  "snow",
+  "gold",
+  "diamond",
+  "bedrock",
+  "oak_log",
+  "moss",
+  "glass_blue",
+  "glass_green",
+  "glass_purple",
+  "white_wool",
+  "black_wool",
+  "red_wool",
+  "blue_wool",
+  "yellow_wool",
+  "orange_wool",
+  "purple_wool",
+  "white_concrete",
+  "black_concrete",
+  "red_concrete",
+  "blue_concrete",
+  "yellow_concrete",
+  "bookshelf",
+  "lantern",
+  "glowstone",
+  "terracotta",
+  "marble",
+  "copper",
+  "brick_white",
+  "dark_wood",
+  "oak_leaves",
+  "flower_pink",
+  "flower_blue",
+  "mossy_stone",
+  "dark_bricks",
+  "cream",
+  "lavender"
+]);
+
+function cleanPlayerName(value: string | null): string {
+  if (!value) return "Spieler";
+
+  const cleaned = Array.from(
+    value
+      .replace(/[\u0000-\u001F\u007F]/g, "")
+      .trim()
+  )
+    .slice(0, MAX_NAME_LENGTH)
+    .join("");
+
+  return cleaned || "Spieler";
+}
 
 function getPlayer(ws: WebSocket): Player | null {
-  return ws.deserializeAttachment() as Player | null;
+  try {
+    return ws.deserializeAttachment() as Player | null;
+  } catch {
+    return null;
+  }
 }
 
 function send(ws: WebSocket, data: unknown) {
   try {
     ws.send(JSON.stringify(data));
   } catch {
-    // Verbindung ist möglicherweise bereits geschlossen.
+    // Verbindung möglicherweise geschlossen.
   }
 }
 
 export class MyDurableObject extends DurableObject<Env> {
-
   async fetch(request: Request): Promise<Response> {
-    const upgrade = request.headers.get("Upgrade");
-
-    if (upgrade?.toLowerCase() !== "websocket") {
+    if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
       return new Response("WebSocket connection required", {
         status: 426
       });
@@ -71,11 +134,18 @@ export class MyDurableObject extends DurableObject<Env> {
       });
     }
 
+    const url = new URL(request.url);
+    const playerName = cleanPlayerName(
+      url.searchParams.get("name")
+    );
+
     const pair = new WebSocketPair();
-    const [client, server] = Object.values(pair);
+    const client = pair[0];
+    const server = pair[1];
 
     const player: Player = {
       id: crypto.randomUUID(),
+      name: playerName,
       x: 0,
       y: 4,
       z: 0,
@@ -84,18 +154,31 @@ export class MyDurableObject extends DurableObject<Env> {
     };
 
     server.serializeAttachment(player);
-
     this.ctx.acceptWebSocket(server);
 
+    // Bereits gespeicherte Blöcke laden.
+    const savedBlocks =
+      await this.ctx.storage.get<Record<string, string>>("blocks") ?? {};
+
+    // Bereits verbundene Spieler ermitteln.
     const players = this.ctx.getWebSockets()
       .filter(ws => ws !== server)
       .map(ws => getPlayer(ws))
       .filter((p): p is Player => p !== null);
 
+    // Gespeicherte Blöcke für den neuen Spieler vorbereiten.
+    const blocks: StoredBlock[] = Object.entries(savedBlocks).map(
+      ([key, block]) => {
+        const [x, y, z] = key.split(",").map(Number);
+        return { x, y, z, block };
+      }
+    );
+
     send(server, {
       type: "welcome",
       playerId: player.id,
-      players
+      players,
+      blocks
     });
 
     this.broadcast({
@@ -114,7 +197,6 @@ export class MyDurableObject extends DurableObject<Env> {
     message: string | ArrayBuffer
   ) {
     const player = getPlayer(ws);
-
     if (!player) return;
 
     let data: ClientMessage;
@@ -126,11 +208,12 @@ export class MyDurableObject extends DurableObject<Env> {
 
       if (raw.length > 2048) return;
 
-      data = JSON.parse(raw);
+      data = JSON.parse(raw) as ClientMessage;
     } catch {
       return;
     }
 
+    // Spielerbewegung
     if (data.type === "move") {
       const values = [
         data.x,
@@ -142,7 +225,6 @@ export class MyDurableObject extends DurableObject<Env> {
 
       if (!values.every(Number.isFinite)) return;
 
-      // Verhindert absurde Positionswerte.
       if (
         Math.abs(data.x) > 10000 ||
         Math.abs(data.y) > 10000 ||
@@ -168,6 +250,7 @@ export class MyDurableObject extends DurableObject<Env> {
       return;
     }
 
+    // Block setzen oder abbauen
     if (data.type === "block") {
       if (
         !Number.isInteger(data.x) ||
@@ -176,8 +259,21 @@ export class MyDurableObject extends DurableObject<Env> {
         Math.abs(data.x) > 1000 ||
         Math.abs(data.y) > 1000 ||
         Math.abs(data.z) > 1000 ||
-        !ALLOWED_BLOCKS.includes(data.block)
+        !ALLOWED_BLOCKS.has(data.block)
       ) return;
+
+      const key = `${data.x},${data.y},${data.z}`;
+
+      const savedBlocks =
+        await this.ctx.storage.get<Record<string, string>>("blocks") ?? {};
+
+      if (data.block === "air") {
+        delete savedBlocks[key];
+      } else {
+        savedBlocks[key] = data.block;
+      }
+
+      await this.ctx.storage.put("blocks", savedBlocks);
 
       this.broadcast({
         type: "block-changed",
@@ -197,13 +293,6 @@ export class MyDurableObject extends DurableObject<Env> {
     wasClean: boolean
   ) {
     const player = getPlayer(ws);
-
-    if (code >= 1000 && code < 5000 &&
-        ![1004, 1005, 1006, 1015].includes(code)) {
-      ws.close(code, reason);
-    } else {
-      ws.close();
-    }
 
     if (player) {
       this.broadcast({
@@ -246,7 +335,9 @@ export default {
       });
     }
 
-    const match = url.pathname.match(/^\/room\/([a-zA-Z0-9_-]{1,40})$/);
+    const match = url.pathname.match(
+      /^\/room\/([a-zA-Z0-9_-]{1,40})$/
+    );
 
     if (!match) {
       return new Response("Unknown endpoint", {
