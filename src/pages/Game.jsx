@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { PointerLockControls } from 'three/examples/jsm/controls/PointerLockControls.js';
 
-const SERVER_URL = 'wss://einefichte-minecraft.henr-bra-919.workers.dev';
+const SERVER_URL = 'wss://einefichte-minecraft-server.henr-bra-919.workers.dev';
 
 const BLOCKS = [
   { id: 'grass', name: 'Gras', color: '#579447' },
